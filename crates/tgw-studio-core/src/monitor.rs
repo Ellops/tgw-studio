@@ -95,18 +95,26 @@ pub enum MonitorEvent {
 ///
 /// A report is read from the last prefix on the line: the C3's USB-Serial-JTAG drops output
 /// while no host reads it, so the first line after opening the port can start with a fragment.
+/// A reset can also cut a report short, leaving its prefix in front of the ROM's first log line;
+/// what follows a prefix without a JSON object is kept as log text.
 #[must_use]
 pub fn parse_line(raw: &str) -> MonitorEvent {
     let text = strip_ansi(raw.trim_end_matches(['\r', '\n']));
-    match text.rfind(TEL_PREFIX) {
-        Some(at) => match serde_json::from_str::<Telemetry>(&text[at + TEL_PREFIX.len()..]) {
-            Ok(report) => MonitorEvent::Telemetry(report),
-            Err(e) => MonitorEvent::BadReport {
-                error: e.to_string(),
-                text,
-            },
+    let Some(at) = text.rfind(TEL_PREFIX) else {
+        return MonitorEvent::Log { text };
+    };
+    let rest = &text[at + TEL_PREFIX.len()..];
+    if !rest.starts_with('{') {
+        return MonitorEvent::Log {
+            text: rest.to_owned(),
+        };
+    }
+    match serde_json::from_str::<Telemetry>(rest) {
+        Ok(report) => MonitorEvent::Telemetry(report),
+        Err(e) => MonitorEvent::BadReport {
+            error: e.to_string(),
+            text,
         },
-        None => MonitorEvent::Log { text },
     }
 }
 
@@ -348,6 +356,13 @@ mod tests {
         assert!(matches!(parse_line(&line), MonitorEvent::Telemetry(_)));
         let line = format!("TGW:TEL {{\"v\":1,\"ui{REPORT}");
         assert!(matches!(parse_line(&line), MonitorEvent::Telemetry(_)));
+        // Seen after a reset from the monitor: a cut report, then the ROM's first line.
+        assert_eq!(
+            parse_line("TGW:TEL ESP-ROM:esp32c3-api1-20210207\r"),
+            MonitorEvent::Log {
+                text: "ESP-ROM:esp32c3-api1-20210207".into()
+            }
+        );
     }
 
     #[test]
