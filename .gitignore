@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+.DS_Store
+
+# Command key files hold secrets: import them into the gateway, then delete them.
+*.tgwkeys.json
+keys.json
+# Firmware packages and images stay out of the repo.
+*.tgwpkg
+/*.bin

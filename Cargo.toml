@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/tgw-studio-core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Ewerton Vasconcelos Lopes <81588048+Ellops@users.noreply.github.com>"]
+publish = false
+
+[workspace.dependencies]
+# Shared with the firmware and the OTA tools, pinned to the commits this tool was tested against.
+tgw-devcfg = { git = "https://github.com/Ellops/telemetry-node-esp32", rev = "eff311a6d44dc6832856bfc7ddddb7d17e907197" }
+tgw2-proto = { git = "https://github.com/Ellops/tgw-control-ota", rev = "6e3507f2ab198fbdd94146285c4f95945be70383" }
+tgw-ota-core = { git = "https://github.com/Ellops/tgw-control-ota", rev = "6e3507f2ab198fbdd94146285c4f95945be70383" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
