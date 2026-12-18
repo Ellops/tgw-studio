@@ -2,8 +2,8 @@
 //!
 //! Serial work blocks, so it runs on Tauri's blocking pool. Flash progress goes out as
 //! `flash:progress` events ([`FlashEvent`]) and the monitor's output as `monitor:event` events
-//! ([`MonitorEvent`]). One job runs at a time. A job checks its arguments, then stops the monitor
-//! so it can open the port.
+//! ([`Seen`]). One job runs at a time. A job checks its arguments, then stops the monitor so it
+//! can open the port.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![expect(
@@ -12,23 +12,28 @@
 )]
 
 use std::fs;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
+use tgw_studio_core::apps::Installed;
 use tgw_studio_core::board::{self, Board};
 use tgw_studio_core::config::{NodeSettings, RecordState};
-use tgw_studio_core::flash::{DeviceSummary, FlashEvent, Session};
+use tgw_studio_core::flash::{self, DeviceSummary, FlashEvent, MapEntry, Session};
+use tgw_studio_core::keys::{KeyFile, parse_uid};
 use tgw_studio_core::monitor::{DEFAULT_BAUD, Monitor, MonitorEvent};
 use tgw_studio_core::package::{Package, PackageInfo, TrustedKey};
 use tgw_studio_core::ports::{self, PortInfo};
 use tgw_studio_core::provision::{self, Prepared, ProvisionReport, Ready};
+use tgw_studio_core::watch::{DEFAULT_THRESHOLD, Verdict, Watch};
 
 /// Event carrying a [`FlashEvent`].
 const FLASH_EVENT: &str = "flash:progress";
-/// Event carrying a [`MonitorEvent`].
+/// Event carrying what the monitor [`Seen`].
 const MONITOR_EVENT: &str = "monitor:event";
 
 type Res<T> = Result<T, String>;
@@ -40,6 +45,8 @@ fn err(e: impl std::fmt::Display) -> String {
 #[derive(Default)]
 struct AppState {
     monitor: Mutex<Option<Monitor>>,
+    /// Judges the running monitor's reports.
+    watch: Mutex<Option<Arc<Mutex<Watch>>>>,
     busy: AtomicBool,
 }
 
@@ -95,16 +102,22 @@ fn progress(app: &AppHandle) -> impl FnMut(FlashEvent) + '_ {
 struct BoardEntry {
     id: &'static str,
     name: &'static str,
+    flash_size: u32,
+    map: Vec<MapEntry>,
 }
 
-/// The boards the app can flash.
+/// The boards the app can flash, with the layout of their flash.
 #[tauri::command]
-fn list_boards() -> Vec<BoardEntry> {
+fn list_boards() -> Res<Vec<BoardEntry>> {
     board::BOARDS
         .iter()
-        .map(|b| BoardEntry {
-            id: b.id,
-            name: b.name,
+        .map(|b| {
+            Ok(BoardEntry {
+                id: b.id,
+                name: b.name,
+                flash_size: b.flash_size,
+                map: flash::flash_map(b).map_err(err)?,
+            })
         })
         .collect()
 }
@@ -175,10 +188,11 @@ async fn inspect_package(
 #[derive(Serialize)]
 struct DeviceReport {
     device: DeviceSummary,
+    installed: Installed,
     config: RecordState,
 }
 
-/// Connects to the chip on `port`, reads its config record, and resets it into its app.
+/// Connects to the chip on `port`, reads its apps and config record, and resets it into its app.
 #[tauri::command]
 async fn device_info(state: State<'_, AppState>, port: String, board: String) -> Res<DeviceReport> {
     let board = find_board(&board)?;
@@ -186,10 +200,77 @@ async fn device_info(state: State<'_, AppState>, port: String, board: String) ->
     state.stop_monitor();
     blocking(move || {
         let mut session = Session::connect(&port, board).map_err(err)?;
+        let installed = session.read_apps().map_err(err)?;
         let config = session.read_config().map_err(err)?;
         let device = session.device().clone();
         session.finish(&mut |_| {}).map_err(err)?;
-        Ok(DeviceReport { device, config })
+        Ok(DeviceReport {
+            device,
+            installed,
+            config,
+        })
+    })
+    .await
+}
+
+#[derive(Serialize)]
+struct KeyStatus {
+    /// The file has a command key for this node.
+    known: bool,
+    /// Nodes in the file; 0 when there is no file yet.
+    nodes: usize,
+}
+
+/// Whether the key file already has a key for a node. Reads the file, writes nothing.
+#[tauri::command]
+fn key_status(key_file: PathBuf, uid: String) -> Res<KeyStatus> {
+    let uid = parse_uid(&uid).ok_or_else(|| format!("{uid:?} is not a UID such as 0x32000001"))?;
+    let keys = KeyFile::read_or_new(&key_file).map_err(err)?;
+    Ok(KeyStatus {
+        known: keys.get(uid).is_some(),
+        nodes: keys.len(),
+    })
+}
+
+/// The folder key files go to unless the user picks another: `tgw` in their documents.
+#[tauri::command]
+fn default_key_folder(app: AppHandle) -> Res<PathBuf> {
+    Ok(app.path().document_dir().map_err(err)?.join("tgw"))
+}
+
+/// Asks for a firmware package. `None` when the user cancels.
+#[tauri::command]
+async fn pick_package(window: WebviewWindow) -> Res<Option<PathBuf>> {
+    blocking(move || {
+        window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Choose a firmware package")
+            .add_filter("TGW firmware package", &["tgwpkg"])
+            .blocking_pick_file()
+            .map(|file| file.into_path().map_err(err))
+            .transpose()
+    })
+    .await
+}
+
+/// Asks for the folder the key file lives in. `None` when the user cancels.
+#[tauri::command]
+async fn pick_key_folder(window: WebviewWindow, current: PathBuf) -> Res<Option<PathBuf>> {
+    blocking(move || {
+        let mut dialog = window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Choose the folder for the key file");
+        if let Some(dir) = current.ancestors().find(|dir: &&Path| dir.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        dialog
+            .blocking_pick_folder()
+            .map(|folder| folder.into_path().map_err(err))
+            .transpose()
     })
     .await
 }
@@ -307,24 +388,86 @@ async fn unprovision(
     .await
 }
 
-/// Starts the monitor on `port`, replacing a running one.
+/// Something the monitor saw, with when it arrived and what the spike watch makes of it.
+#[derive(Serialize)]
+struct Seen {
+    /// Arrival on this computer, ms since the Unix epoch. The node has no clock.
+    at_ms: u64,
+    #[serde(flatten)]
+    event: MonitorEvent,
+    /// For reports with a vibration peak.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verdict: Option<Verdict>,
+}
+
+impl Seen {
+    fn now(event: MonitorEvent, watch: &Mutex<Watch>) -> Self {
+        let at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let peak = match &event {
+            MonitorEvent::Telemetry { report, .. } => report.vib_peak_g,
+            _ => None,
+        };
+        let verdict = peak.map(|peak| {
+            watch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .judge(at_ms, peak)
+        });
+        Self {
+            at_ms,
+            event,
+            verdict,
+        }
+    }
+}
+
+/// Starts the monitor on `port`, replacing a running one. The spike watch starts over.
 #[tauri::command]
-async fn monitor_start(app: AppHandle, state: State<'_, AppState>, port: String) -> Res<()> {
+async fn monitor_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    port: String,
+    threshold: Option<f64>,
+) -> Res<()> {
     if state.busy.load(Ordering::Acquire) {
         return Err("a job is using the port".into());
     }
+    let watch = Watch::new(threshold.unwrap_or(DEFAULT_THRESHOLD)).map_err(err)?;
+    let watch = Arc::new(Mutex::new(watch));
     state.stop_monitor();
+    let judge = Arc::clone(&watch);
     let monitor = blocking(move || {
         Monitor::start(&port, DEFAULT_BAUD, move |event: MonitorEvent| {
-            let _ = app.emit(MONITOR_EVENT, &event);
+            let _ = app.emit(MONITOR_EVENT, &Seen::now(event, &judge));
         })
         .map_err(err)
     })
     .await?;
+    if let Ok(mut slot) = state.watch.lock() {
+        *slot = Some(watch);
+    }
     if let Ok(mut slot) = state.monitor.lock() {
         *slot = Some(monitor);
     }
     Ok(())
+}
+
+/// Changes the spike threshold and judges the reports seen so far again.
+#[tauri::command]
+fn monitor_threshold(state: State<'_, AppState>, threshold: f64) -> Res<Vec<Verdict>> {
+    let slot = state.watch.lock().map_err(err)?;
+    let Some(watch) = slot.as_ref() else {
+        // Nothing was monitored yet: only check the number.
+        Watch::new(threshold).map_err(err)?;
+        return Ok(Vec::new());
+    };
+    watch
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_threshold(threshold)
+        .map_err(err)
 }
 
 /// Stops the monitor.
@@ -353,6 +496,7 @@ struct StudioSettings {
     wifi_ssid: Option<String>,
     sample_interval_secs: Option<u16>,
     heartbeat_every: Option<u16>,
+    threshold: Option<f64>,
 }
 
 fn settings_path(app: &AppHandle) -> Res<PathBuf> {
@@ -389,6 +533,7 @@ fn save_settings(app: AppHandle, settings: StudioSettings) -> Res<()> {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             list_boards,
@@ -396,10 +541,15 @@ fn main() {
             check_ota_key,
             inspect_package,
             device_info,
+            key_status,
+            default_key_folder,
+            pick_package,
+            pick_key_folder,
             flash_firmware,
             provision,
             unprovision,
             monitor_start,
+            monitor_threshold,
             monitor_stop,
             monitor_reset,
             get_settings,

@@ -13,12 +13,12 @@
         "title": "TGW Studio",
         "width": 1100,
         "height": 760,
-        "minWidth": 900,
-        "minHeight": 600
+        "minWidth": 960,
+        "minHeight": 620
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'"
     }
   },
   "bundle": {
