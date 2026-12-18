@@ -21,7 +21,7 @@ pub const MAGIC: [u8; 8] = *b"TGWPKG01";
 const IMAGE_START: usize = MAGIC.len() + OTA_OFFER_FRAME_LEN;
 
 /// ESP app image header: magic byte, and where the chip ID sits.
-const IMAGE_MAGIC: u8 = 0xE9;
+pub(crate) const IMAGE_MAGIC: u8 = 0xE9;
 const IMAGE_CHIP_ID: usize = 12;
 /// The app descriptor (`esp_app_desc_t`) opens the first segment, after the 24-byte image header
 /// and the 8-byte segment header.
@@ -306,7 +306,7 @@ impl VerifiedPackage {
 }
 
 /// Reads the app descriptor at the start of an image, if there is one.
-fn app_descriptor(image: &[u8]) -> Option<AppDescriptor> {
+pub(crate) fn app_descriptor(image: &[u8]) -> Option<AppDescriptor> {
     let desc = image.get(APP_DESC..APP_DESC + 112)?;
     if u32::from_le_bytes(desc[..4].try_into().ok()?) != APP_DESC_MAGIC {
         return None;

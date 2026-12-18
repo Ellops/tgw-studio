@@ -1,7 +1,7 @@
 //! Writing to a node over USB, through espflash used as a library.
 //!
 //! A [`Session`] holds one connection to the chip's ROM loader (with espflash's RAM stub). Over it
-//! the tool reads the config record back, then does at most one job: flash a full image
+//! the tool reads what the node holds, then does at most one job: flash a full image
 //! (bootloader, partition table, app, and optionally the config record), write only the config
 //! record, or erase it. Every write is checked with the stub's MD5 afterwards.
 //!
@@ -22,7 +22,8 @@ use serialport::{FlowControl, UsbPortInfo};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::board::{Board, Layout, LayoutError};
+use crate::apps::{self, Installed};
+use crate::board::{Board, Layout, LayoutError, Partition, SECTOR};
 use crate::config::{self, ConfigRecord, RECORD_LEN, RecordState};
 use crate::package::VerifiedPackage;
 use crate::ports::{self, USB_SERIAL_JTAG_PID};
@@ -130,6 +131,51 @@ pub enum Part {
     Config,
     /// `otadata`, erased so the bootloader starts `ota_0`.
     OtaData,
+}
+
+/// A partition, and what a full flash job writes to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MapEntry {
+    /// The partition.
+    #[serde(flatten)]
+    pub partition: Partition,
+    /// The part of a job that touches it; `None` when every job leaves it alone.
+    pub part: Option<Part>,
+    /// Bytes a job writes to it. `None` for the app, whose size depends on the package, and for
+    /// what is not written.
+    pub writes: Option<usize>,
+}
+
+/// The board's flash, with the parts of a full flash job marked on it.
+pub fn flash_map(board: &Board) -> Result<Vec<MapEntry>, LayoutError> {
+    let layout = board.layout()?;
+    let jobs = [
+        (
+            board.bootloader_offset,
+            Part::Bootloader,
+            Some(board.bootloader.len()),
+        ),
+        (
+            board.partition_table_offset,
+            Part::PartitionTable,
+            Some(board.partition_table.len()),
+        ),
+        (layout.otadata.offset, Part::OtaData, None),
+        (layout.app.offset, Part::App, None),
+        (layout.config.offset, Part::Config, Some(RECORD_LEN)),
+    ];
+    Ok(board
+        .partitions()?
+        .into_iter()
+        .map(|partition| {
+            let job = jobs.iter().find(|(at, ..)| *at == partition.region.offset);
+            MapEntry {
+                part: job.map(|&(_, part, _)| part),
+                writes: job.and_then(|&(_, _, writes)| writes),
+                partition,
+            }
+        })
+        .collect())
 }
 
 /// Progress of a job, for a progress bar or a log.
@@ -458,6 +504,28 @@ impl Session {
         Ok(config::inspect(&bytes))
     }
 
+    /// Reads which app each OTA slot holds, which slot starts, and the bootloader's flash mode.
+    pub fn read_apps(&mut self) -> Result<Installed, FlashError> {
+        let Layout {
+            otadata,
+            app,
+            other_app,
+            ..
+        } = self.layout;
+        let boot = self.read(self.board.bootloader_offset, 4)?;
+        let first = self.read(otadata.offset, apps::OTA_ENTRY_LEN)?;
+        let second = self.read(otadata.offset + SECTOR, apps::OTA_ENTRY_LEN)?;
+        let starts = apps::starting_slot([&first, &second]);
+        let mut read = |offset, len| self.read(offset, len).map(|bytes| bytes.to_vec());
+        Ok(Installed {
+            bootloader: apps::flash_mode(&boot),
+            slots: [
+                apps::read_slot("ota_0", app, starts == 0, &mut read)?,
+                apps::read_slot("ota_1", other_app, starts == 1, &mut read)?,
+            ],
+        })
+    }
+
     /// Reads flash into memory with the stub's read command, checking its MD5. Unlike espflash's
     /// own read functions it does not go through a file, since the config record holds secrets.
     fn read(&mut self, offset: u32, len: usize) -> Result<Zeroizing<Vec<u8>>, FlashError> {
@@ -525,6 +593,29 @@ mod tests {
             assert!(chip_of(board).is_some(), "{}", board.id);
         }
         assert_eq!(chip_of(&ESP32C3_4MB), Some(Chip::Esp32c3));
+    }
+
+    #[test]
+    fn the_map_marks_what_a_job_touches() {
+        let map = flash_map(&ESP32C3_4MB).unwrap();
+        let marked: Vec<_> = map
+            .iter()
+            .filter_map(|e| Some((e.partition.name.as_str(), e.part?, e.writes)))
+            .collect();
+        assert_eq!(
+            marked,
+            [
+                ("bootloader", Part::Bootloader, Some(20_560)),
+                ("partition table", Part::PartitionTable, Some(256)),
+                ("otadata", Part::OtaData, None),
+                ("ota_0", Part::App, None),
+                ("tgwcfg", Part::Config, Some(RECORD_LEN)),
+            ]
+        );
+        let json = serde_json::to_value(&map[0]).unwrap();
+        assert_eq!(json["name"], "bootloader");
+        assert_eq!(json["offset"], 0);
+        assert_eq!(json["part"], "bootloader");
     }
 
     #[test]

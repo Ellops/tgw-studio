@@ -71,8 +71,20 @@ pub struct Layout {
     pub otadata: Region,
     /// `ota_0`: the app slot a USB flash writes.
     pub app: Region,
+    /// `ota_1`: the other app slot, which a USB flash leaves alone.
+    pub other_app: Region,
     /// `tgwcfg`: the node config record.
     pub config: Region,
+}
+
+/// A named region of flash, for drawing a board's layout.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Partition {
+    /// Name in the partition table, or `bootloader` and `partition table` for what precedes it.
+    pub name: String,
+    /// Where it is.
+    #[serde(flatten)]
+    pub region: Region,
 }
 
 /// The partition table lacks a partition the tool needs.
@@ -87,13 +99,45 @@ pub enum LayoutError {
 }
 
 impl Board {
-    /// Reads the partitions the tool writes from [`Board::partition_table`].
-    pub fn layout(&self) -> Result<Layout, LayoutError> {
+    fn table(&self) -> Result<PartitionTable, LayoutError> {
         // On flash the table is followed by erased bytes, which the parser looks for.
         let mut sector = self.partition_table.to_vec();
         sector.resize(SECTOR as usize, 0xFF);
-        let table = PartitionTable::try_from_bytes(sector)
-            .map_err(|e| LayoutError::Table(e.to_string()))?;
+        PartitionTable::try_from_bytes(sector).map_err(|e| LayoutError::Table(e.to_string()))
+    }
+
+    /// Everything on the board's flash in address order: the bootloader, the partition table and
+    /// the partitions it lists.
+    pub fn partitions(&self) -> Result<Vec<Partition>, LayoutError> {
+        let before = [
+            (
+                "bootloader",
+                self.bootloader_offset,
+                self.partition_table_offset - self.bootloader_offset,
+            ),
+            ("partition table", self.partition_table_offset, SECTOR),
+        ];
+        let mut all: Vec<Partition> = before
+            .into_iter()
+            .map(|(name, offset, size)| Partition {
+                name: name.to_owned(),
+                region: Region { offset, size },
+            })
+            .collect();
+        all.extend(self.table()?.partitions().iter().map(|p| Partition {
+            name: p.name(),
+            region: Region {
+                offset: p.offset(),
+                size: p.size(),
+            },
+        }));
+        all.sort_by_key(|p| p.region.offset);
+        Ok(all)
+    }
+
+    /// Reads the partitions the tool writes from [`Board::partition_table`].
+    pub fn layout(&self) -> Result<Layout, LayoutError> {
+        let table = self.table()?;
         let region = |name: &'static str| {
             table
                 .find(name)
@@ -106,6 +150,7 @@ impl Board {
         Ok(Layout {
             otadata: region("otadata")?,
             app: region("ota_0")?,
+            other_app: region("ota_1")?,
             config: region("tgwcfg")?,
         })
     }
@@ -125,7 +170,38 @@ mod tests {
         let layout = ESP32C3_4MB.layout().unwrap();
         assert_eq!(layout.otadata, region(0xD000, 0x2000));
         assert_eq!(layout.app, region(0x1_0000, 0x1E_0000));
+        assert_eq!(layout.other_app, region(0x1F_0000, 0x1E_0000));
         assert_eq!(layout.config, region(0x3D_1000, SECTOR));
+    }
+
+    #[test]
+    fn partitions_cover_the_flash_in_order() {
+        let all = ESP32C3_4MB.partitions().unwrap();
+        let names: Vec<_> = all.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "bootloader",
+                "partition table",
+                "nvs",
+                "otadata",
+                "phy_init",
+                "ota_0",
+                "ota_1",
+                "tgwstate",
+                "tgwcfg"
+            ]
+        );
+        let mut end = 0;
+        for p in &all {
+            assert_eq!(
+                p.region.offset, end,
+                "{} starts where the last ends",
+                p.name
+            );
+            end += p.region.size;
+        }
+        assert!(end <= ESP32C3_4MB.flash_size);
     }
 
     #[test]

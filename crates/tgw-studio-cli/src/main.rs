@@ -288,6 +288,19 @@ fn info(args: &PortArgs) -> Res<()> {
     let board = find_board(&args.board)?;
     let port = pick_port(args.port.clone())?;
     let mut session = connect(&port, board)?;
+    let installed = session.read_apps().map_err(|e| e.to_string())?;
+    for slot in &installed.slots {
+        let what = match (&slot.app, slot.used) {
+            (Some(app), Some(used)) => format!(
+                "{} {} (built {} {}), {used} bytes",
+                app.project, app.version, app.date, app.time
+            ),
+            (None, Some(used)) => format!("an app without a descriptor, {used} bytes"),
+            _ => "empty".to_owned(),
+        };
+        let mark = if slot.starts { " <- starts" } else { "" };
+        println!("{}: {what}{mark}", slot.name);
+    }
     let state = session.read_config().map_err(|e| e.to_string())?;
     match &state {
         RecordState::Blank => println!("Config: none (build-time settings)"),
