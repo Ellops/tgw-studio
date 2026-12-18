@@ -3184,6 +3184,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "spikeguard"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e133c2a18a86f3235f74dfe8491c0869018d61ad30948605f542da1931cf6d6c"
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3679,6 +3685,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serialport",
+ "spikeguard",
  "tgw-devcfg",
  "tgw-ota-core",
  "tgw2-proto",

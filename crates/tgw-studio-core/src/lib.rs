@@ -11,3 +11,4 @@ pub mod monitor;
 pub mod package;
 pub mod ports;
 pub mod provision;
+pub mod watch;
