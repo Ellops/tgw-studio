@@ -1,9 +1,12 @@
 //! Writing to a node over USB, through espflash used as a library.
 //!
 //! A [`Session`] holds one connection to the chip's ROM loader (with espflash's RAM stub). Over it
-//! the tool flashes a full image (bootloader, partition table, app, and optionally the config
-//! record), writes or erases only the config record, or reads the record back. Every write is
-//! checked with the stub's MD5 afterwards. [`Session::finish`] resets the chip into its app.
+//! the tool reads the config record back, then does at most one job: flash a full image
+//! (bootloader, partition table, app, and optionally the config record), write only the config
+//! record, or erase it. Every write is checked with the stub's MD5 afterwards.
+//!
+//! espflash resets the chip at the end of every write, so a job takes the session by value and
+//! leaves the node running its app. A session that only read ends with [`Session::finish`].
 
 use std::borrow::Cow;
 use std::time::Duration;
@@ -137,7 +140,7 @@ pub enum FlashEvent {
     Writing {
         /// The part.
         part: Part,
-        /// Bytes written so far.
+        /// Bytes written so far, counted in whole chunks.
         done: usize,
         /// Bytes to write.
         total: usize,
@@ -167,43 +170,70 @@ pub enum FlashEvent {
     Resetting,
 }
 
-/// Turns espflash's progress callbacks into [`FlashEvent`]s.
+/// The part being written: where, what, how many bytes, and in how many chunks.
+#[derive(Debug, Clone, Copy)]
+struct Current {
+    addr: u32,
+    part: Part,
+    size: usize,
+    chunks: usize,
+}
+
+/// Turns espflash's progress callbacks, which count chunks, into [`FlashEvent`]s in bytes.
 struct Reporter<'a> {
     parts: Vec<(u32, Part, usize)>,
-    current: Option<(u32, Part, usize)>,
+    current: Option<Current>,
     on_event: &'a mut dyn FnMut(FlashEvent),
 }
 
-impl ProgressCallbacks for Reporter<'_> {
-    fn init(&mut self, addr: u32, total: usize) {
-        self.current = self.parts.iter().copied().find(|(a, ..)| *a == addr);
-        if let Some((_, part, _)) = self.current {
+impl Reporter<'_> {
+    fn writing(&mut self, chunks_done: usize) {
+        if let Some(c) = self.current {
+            let done = (c.size * chunks_done.min(c.chunks))
+                .checked_div(c.chunks)
+                .unwrap_or(0);
             (self.on_event)(FlashEvent::Writing {
-                part,
-                done: 0,
-                total,
+                part: c.part,
+                done,
+                total: c.size,
             });
         }
     }
+}
 
-    fn update(&mut self, current: usize) {
-        if let Some((_, part, total)) = self.current {
-            (self.on_event)(FlashEvent::Writing {
+impl ProgressCallbacks for Reporter<'_> {
+    fn init(&mut self, addr: u32, chunks: usize) {
+        self.current = self
+            .parts
+            .iter()
+            .find(|(a, ..)| *a == addr)
+            .map(|&(addr, part, size)| Current {
+                addr,
                 part,
-                done: current.min(total),
-                total,
+                size,
+                chunks,
             });
-        }
+        self.writing(0);
+    }
+
+    fn update(&mut self, chunks_done: usize) {
+        self.writing(chunks_done);
     }
 
     fn verifying(&mut self) {
-        if let Some((_, part, _)) = self.current {
-            (self.on_event)(FlashEvent::Verifying { part });
+        if let Some(c) = self.current {
+            (self.on_event)(FlashEvent::Verifying { part: c.part });
         }
     }
 
     fn finish(&mut self, skipped: bool) {
-        if let Some((offset, part, size)) = self.current.take() {
+        if let Some(Current {
+            addr: offset,
+            part,
+            size,
+            ..
+        }) = self.current.take()
+        {
             (self.on_event)(FlashEvent::Written {
                 part,
                 offset,
@@ -326,8 +356,9 @@ impl Session {
         &self.layout
     }
 
+    /// Writes and checks `parts`. espflash then resets the chip, which ends the session.
     fn write(
-        &mut self,
+        mut self,
         parts: &[(Part, u32, &[u8])],
         on_event: &mut dyn FnMut(FlashEvent),
     ) -> Result<(), FlashError> {
@@ -345,6 +376,10 @@ impl Session {
             on_event,
         };
         self.flasher.write_bins_to_flash(&segments, &mut reporter)?;
+        on_event(FlashEvent::Resetting);
+        // Let the port close before anyone opens it again.
+        drop(self);
+        std::thread::sleep(Duration::from_millis(100));
         Ok(())
     }
 
@@ -360,12 +395,12 @@ impl Session {
         Ok(())
     }
 
-    /// Writes a full image: bootloader, partition table, the package's app into `ota_0`, and
-    /// `record` into `tgwcfg` if given. Then erases `otadata`, so the node boots `ota_0`.
+    /// Erases `otadata`, so the bootloader starts `ota_0`, then writes a full image: bootloader,
+    /// partition table, the package's app into `ota_0`, and `record` into `tgwcfg` if given.
     ///
     /// Without a record the node keeps the config it has.
     pub fn flash_firmware(
-        &mut self,
+        mut self,
         package: &VerifiedPackage,
         record: Option<&ConfigRecord>,
         on_event: &mut dyn FnMut(FlashEvent),
@@ -390,18 +425,18 @@ impl Session {
         if let Some(record) = record {
             parts.push((Part::Config, layout.config.offset, record.as_bytes()));
         }
-        self.write(&parts, on_event)?;
         self.erase(
             Part::OtaData,
             layout.otadata.offset,
             layout.otadata.size,
             on_event,
-        )
+        )?;
+        self.write(&parts, on_event)
     }
 
-    /// Writes only the config record. The firmware reads it at the next boot.
+    /// Writes only the config record. The node reads it as it boots, right after.
     pub fn write_config(
-        &mut self,
+        self,
         record: &ConfigRecord,
         on_event: &mut dyn FnMut(FlashEvent),
     ) -> Result<(), FlashError> {
@@ -409,10 +444,12 @@ impl Session {
         self.write(&[(Part::Config, offset, record.as_bytes())], on_event)
     }
 
-    /// Erases the config record: the node falls back to its build-time settings.
-    pub fn erase_config(&mut self, on_event: &mut dyn FnMut(FlashEvent)) -> Result<(), FlashError> {
+    /// Erases the config record and resets the node, which falls back to its build-time
+    /// settings.
+    pub fn erase_config(mut self, on_event: &mut dyn FnMut(FlashEvent)) -> Result<(), FlashError> {
         let config = self.layout.config;
-        self.erase(Part::Config, config.offset, config.size, on_event)
+        self.erase(Part::Config, config.offset, config.size, on_event)?;
+        self.finish(on_event)
     }
 
     /// Reads the config record back, without the password or the key.
@@ -460,7 +497,7 @@ impl Session {
         response.value.try_into().map_err(FlashError::from)
     }
 
-    /// Resets the chip into its app and closes the port.
+    /// Ends a session that did no write: resets the chip into its app and closes the port.
     pub fn finish(self, on_event: &mut dyn FnMut(FlashEvent)) -> Result<(), FlashError> {
         on_event(FlashEvent::Resetting);
         let mut connection = self.flasher.into_connection();
@@ -499,8 +536,9 @@ mod tests {
             current: None,
             on_event: &mut on_event,
         };
-        reporter.init(0x1_0000, 16);
-        reporter.update(20);
+        reporter.init(0x1_0000, 4);
+        reporter.update(2);
+        reporter.update(5);
         reporter.verifying();
         reporter.finish(false);
         reporter.init(0x9999, 4);
@@ -511,6 +549,11 @@ mod tests {
                 FlashEvent::Writing {
                     part: Part::App,
                     done: 0,
+                    total: 16
+                },
+                FlashEvent::Writing {
+                    part: Part::App,
+                    done: 8,
                     total: 16
                 },
                 FlashEvent::Writing {

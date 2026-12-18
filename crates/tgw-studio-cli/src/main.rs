@@ -181,11 +181,10 @@ fn run(cli: Cli) -> Res<()> {
                 None
             };
             let port_name = pick_port(port.port)?;
-            let mut session = connect(&port_name, board)?;
-            session
+            connect(&port_name, board)?
                 .flash_firmware(&verified, node.as_ref().map(|n| &n.record), &mut show)
                 .map_err(|e| e.to_string())?;
-            finish_job(session, node, &port_name, monitor)
+            finish_job(node, &port_name, monitor)
         }
         Cmd::Provision {
             port,
@@ -195,18 +194,17 @@ fn run(cli: Cli) -> Res<()> {
             let board = find_board(&port.board)?;
             let node = prepare(&node)?;
             let port_name = pick_port(port.port)?;
-            let mut session = connect(&port_name, board)?;
-            session
+            connect(&port_name, board)?
                 .write_config(&node.record, &mut show)
                 .map_err(|e| e.to_string())?;
-            finish_job(session, Some(node), &port_name, monitor)
+            finish_job(Some(node), &port_name, monitor)
         }
         Cmd::Unprovision(args) => {
             let board = find_board(&args.board)?;
             let port_name = pick_port(args.port)?;
-            let mut session = connect(&port_name, board)?;
-            session.erase_config(&mut show).map_err(|e| e.to_string())?;
-            session.finish(&mut show).map_err(|e| e.to_string())?;
+            connect(&port_name, board)?
+                .erase_config(&mut show)
+                .map_err(|e| e.to_string())?;
             println!("Config erased. The node now runs on its build-time settings.");
             Ok(())
         }
@@ -410,9 +408,8 @@ fn prepare(args: &NodeArgs) -> Res<Node> {
     })
 }
 
-/// Resets the node, saves the key file, and opens the monitor if asked.
-fn finish_job(session: Session, node: Option<Node>, port: &str, monitor_after: bool) -> Res<()> {
-    session.finish(&mut show).map_err(|e| e.to_string())?;
+/// Saves the key file, and opens the monitor if asked.
+fn finish_job(node: Option<Node>, port: &str, monitor_after: bool) -> Res<()> {
     println!("Done.");
     if let Some(node) = node {
         node.keys
