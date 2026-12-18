@@ -5,4 +5,6 @@ pub mod board;
 pub mod config;
 pub mod hex;
 pub mod keys;
+pub mod monitor;
 pub mod package;
+pub mod ports;
