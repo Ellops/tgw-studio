@@ -292,13 +292,16 @@ fn info(args: &PortArgs) -> Res<()> {
     match &state {
         RecordState::Blank => println!("Config: none (build-time settings)"),
         RecordState::Provisioned(s) => println!(
-            "Config: UID {}, Wi-Fi {:?}{}, gateway {}, every {} s, heartbeat every {}",
+            "Config: UID {}, Wi-Fi {:?}{}, gateway {}, every {} s, {}",
             s.device_uid,
             s.wifi_ssid,
             if s.wifi_password_set { "" } else { " (open)" },
             s.gateway,
             s.sample_interval_secs,
-            s.heartbeat_every
+            match s.heartbeat_every {
+                0 => "no heartbeat".to_owned(),
+                n => format!("heartbeat every {n} samples"),
+            }
         ),
         RecordState::Damaged { reason } => {
             println!("Config: damaged ({reason}); the node uses build-time settings");
