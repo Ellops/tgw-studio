@@ -10,7 +10,9 @@ publish.workspace = true
 [dependencies]
 ed25519-dalek = { version = "2", default-features = false }
 esp-idf-part = "0.6"
+espflash = { version = "=4.7.0", default-features = false, features = ["serialport"] }
 getrandom = "0.3"
+md-5 = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serialport = "4.10"

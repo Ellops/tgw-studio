@@ -1,0 +1,531 @@
+//! Writing to a node over USB, through espflash used as a library.
+//!
+//! A [`Session`] holds one connection to the chip's ROM loader (with espflash's RAM stub). Over it
+//! the tool flashes a full image (bootloader, partition table, app, and optionally the config
+//! record), writes or erases only the config record, or reads the record back. Every write is
+//! checked with the stub's MD5 afterwards. [`Session::finish`] resets the chip into its app.
+
+use std::borrow::Cow;
+use std::time::Duration;
+
+use espflash::command::{Command, CommandType};
+use espflash::connection::{Connection, ResetAfterOperation, ResetBeforeOperation};
+use espflash::flasher::Flasher;
+use espflash::image_format::Segment;
+use espflash::target::{Chip, ProgressCallbacks};
+use md5::{Digest, Md5};
+use serde::Serialize;
+use serialport::{FlowControl, UsbPortInfo};
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+use crate::board::{Board, Layout, LayoutError};
+use crate::config::{self, ConfigRecord, RECORD_LEN, RecordState};
+use crate::package::VerifiedPackage;
+use crate::ports::{self, USB_SERIAL_JTAG_PID};
+
+/// The ROM loader's speed. The C3's USB-Serial-JTAG ignores it.
+const BAUD: u32 = 115_200;
+
+/// Why a job on the node failed.
+#[derive(Debug, Error)]
+pub enum FlashError {
+    /// The port did not open.
+    #[error("could not open {port}: {error}")]
+    Open {
+        /// Port name.
+        port: String,
+        /// Why.
+        error: String,
+    },
+    /// The chip's ROM loader did not answer.
+    #[error(
+        "no answer from the chip on {port} ({error}). If the board has a BOOT button, hold it \
+         while plugging the board in, then try again."
+    )]
+    Connect {
+        /// Port name.
+        port: String,
+        /// espflash's message.
+        error: String,
+    },
+    /// Another chip is connected.
+    #[error("{board} needs an {expected}, but the connected chip is an {found}")]
+    WrongChip {
+        /// Board name.
+        board: &'static str,
+        /// Chip the board needs.
+        expected: Chip,
+        /// Chip found.
+        found: Chip,
+    },
+    /// The chip's flash is too small for the layout.
+    #[error("the chip has {found} bytes of flash; {board} needs {needed}")]
+    FlashTooSmall {
+        /// Board name.
+        board: &'static str,
+        /// Flash found, bytes.
+        found: u32,
+        /// Bytes needed.
+        needed: u32,
+    },
+    /// Secure download mode is on: flash can't be read or verified.
+    #[error("the chip is in secure download mode, which this tool does not support")]
+    SecureDownloadMode,
+    /// The package was checked for another board.
+    #[error("the package was checked for {package}, not for {board}")]
+    BoardMismatch {
+        /// Board the package was checked for.
+        package: &'static str,
+        /// Board of this session.
+        board: &'static str,
+    },
+    /// The board has no usable layout.
+    #[error(transparent)]
+    Layout(#[from] LayoutError),
+    /// espflash failed mid-job.
+    #[error("{0}")]
+    Espflash(String),
+}
+
+impl From<espflash::Error> for FlashError {
+    fn from(e: espflash::Error) -> Self {
+        Self::Espflash(e.to_string())
+    }
+}
+
+/// The chip and flash a session is connected to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeviceSummary {
+    /// Port name.
+    pub port: String,
+    /// Chip, such as `esp32c3`.
+    pub chip: String,
+    /// Chip revision, `major.minor`.
+    pub revision: Option<String>,
+    /// Factory MAC address.
+    pub mac: Option<String>,
+    /// Flash size, bytes.
+    pub flash_size: u32,
+    /// Chip features reported by the ROM.
+    pub features: Vec<String>,
+    /// Connected through the chip's own USB-Serial-JTAG.
+    pub usb_serial_jtag: bool,
+}
+
+/// A region the tool writes, named for progress reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Part {
+    /// Second-stage bootloader.
+    Bootloader,
+    /// Partition table.
+    PartitionTable,
+    /// App image in `ota_0`.
+    App,
+    /// Config record in `tgwcfg`.
+    Config,
+    /// `otadata`, erased so the bootloader starts `ota_0`.
+    OtaData,
+}
+
+/// Progress of a job, for a progress bar or a log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum FlashEvent {
+    /// Writing a part.
+    Writing {
+        /// The part.
+        part: Part,
+        /// Bytes written so far.
+        done: usize,
+        /// Bytes to write.
+        total: usize,
+    },
+    /// Checking a written part against its MD5.
+    Verifying {
+        /// The part.
+        part: Part,
+    },
+    /// A part is written and checked.
+    Written {
+        /// The part.
+        part: Part,
+        /// Its flash offset.
+        offset: u32,
+        /// Its size, bytes.
+        size: usize,
+        /// The flash already held it, so it was skipped.
+        skipped: bool,
+    },
+    /// Erasing a part.
+    Erasing {
+        /// The part.
+        part: Part,
+    },
+    /// Resetting the chip into its app.
+    Resetting,
+}
+
+/// Turns espflash's progress callbacks into [`FlashEvent`]s.
+struct Reporter<'a> {
+    parts: Vec<(u32, Part, usize)>,
+    current: Option<(u32, Part, usize)>,
+    on_event: &'a mut dyn FnMut(FlashEvent),
+}
+
+impl ProgressCallbacks for Reporter<'_> {
+    fn init(&mut self, addr: u32, total: usize) {
+        self.current = self.parts.iter().copied().find(|(a, ..)| *a == addr);
+        if let Some((_, part, _)) = self.current {
+            (self.on_event)(FlashEvent::Writing {
+                part,
+                done: 0,
+                total,
+            });
+        }
+    }
+
+    fn update(&mut self, current: usize) {
+        if let Some((_, part, total)) = self.current {
+            (self.on_event)(FlashEvent::Writing {
+                part,
+                done: current.min(total),
+                total,
+            });
+        }
+    }
+
+    fn verifying(&mut self) {
+        if let Some((_, part, _)) = self.current {
+            (self.on_event)(FlashEvent::Verifying { part });
+        }
+    }
+
+    fn finish(&mut self, skipped: bool) {
+        if let Some((offset, part, size)) = self.current.take() {
+            (self.on_event)(FlashEvent::Written {
+                part,
+                offset,
+                size,
+                skipped,
+            });
+        }
+    }
+}
+
+/// The espflash chip for a board.
+fn chip_of(board: &Board) -> Option<Chip> {
+    match board.chip_id {
+        5 => Some(Chip::Esp32c3),
+        _ => None,
+    }
+}
+
+/// A segment padded to a multiple of 4 bytes, as the loader needs.
+fn segment(addr: u32, data: &[u8]) -> Segment<'_> {
+    let mut data = Cow::Borrowed(data);
+    while data.len() % 4 != 0 {
+        data.to_mut().push(0xFF);
+    }
+    Segment { addr, data }
+}
+
+/// An open connection to a node's ROM loader.
+pub struct Session {
+    flasher: Flasher,
+    board: &'static Board,
+    chip: Chip,
+    layout: Layout,
+    device: DeviceSummary,
+}
+
+impl Session {
+    /// Connects to the chip on `port`, which must suit `board`.
+    pub fn connect(port: &str, board: &'static Board) -> Result<Self, FlashError> {
+        let layout = board.layout()?;
+        let chip = chip_of(board).ok_or_else(|| {
+            FlashError::Espflash(format!("no espflash chip for chip ID {}", board.chip_id))
+        })?;
+        let usb = ports::usb_info(port).unwrap_or(UsbPortInfo {
+            vid: 0,
+            pid: 0,
+            serial_number: None,
+            manufacturer: None,
+            product: None,
+        });
+        let usb_serial_jtag = usb.pid == USB_SERIAL_JTAG_PID;
+        // The C3's USB-Serial-JTAG can come back from a line-driven reset in download mode,
+        // so reset it with the RTC watchdog, which leaves the boot pin alone.
+        let after = if usb_serial_jtag && chip == Chip::Esp32c3 {
+            ResetAfterOperation::WatchdogReset
+        } else {
+            ResetAfterOperation::HardReset
+        };
+        let serial = serialport::new(port, BAUD)
+            .flow_control(FlowControl::None)
+            .open_native()
+            .map_err(|e| FlashError::Open {
+                port: port.to_owned(),
+                error: e.to_string(),
+            })?;
+        let connection =
+            Connection::new(serial, usb, after, ResetBeforeOperation::DefaultReset, BAUD);
+        let mut flasher = Flasher::connect(connection, true, true, false, Some(chip), None)
+            .map_err(|e| FlashError::Connect {
+                port: port.to_owned(),
+                error: e.to_string(),
+            })?;
+        if flasher.secure_download_mode() {
+            return Err(FlashError::SecureDownloadMode);
+        }
+        let info = flasher.device_info()?;
+        if info.chip != chip {
+            return Err(FlashError::WrongChip {
+                board: board.name,
+                expected: chip,
+                found: info.chip,
+            });
+        }
+        if info.flash_size.size() < board.flash_size {
+            return Err(FlashError::FlashTooSmall {
+                board: board.name,
+                found: info.flash_size.size(),
+                needed: board.flash_size,
+            });
+        }
+        let device = DeviceSummary {
+            port: port.to_owned(),
+            chip: info.chip.to_string(),
+            revision: info
+                .revision
+                .map(|(major, minor)| format!("{major}.{minor}")),
+            mac: info.mac_address,
+            flash_size: info.flash_size.size(),
+            features: info.features,
+            usb_serial_jtag,
+        };
+        Ok(Self {
+            flasher,
+            board,
+            chip,
+            layout,
+            device,
+        })
+    }
+
+    /// The connected chip.
+    #[must_use]
+    pub fn device(&self) -> &DeviceSummary {
+        &self.device
+    }
+
+    /// The layout this session writes.
+    #[must_use]
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    fn write(
+        &mut self,
+        parts: &[(Part, u32, &[u8])],
+        on_event: &mut dyn FnMut(FlashEvent),
+    ) -> Result<(), FlashError> {
+        let segments: Vec<Segment<'_>> = parts
+            .iter()
+            .map(|&(_, addr, data)| segment(addr, data))
+            .collect();
+        let mut reporter = Reporter {
+            parts: parts
+                .iter()
+                .zip(&segments)
+                .map(|(&(part, addr, _), seg)| (addr, part, seg.data.len()))
+                .collect(),
+            current: None,
+            on_event,
+        };
+        self.flasher.write_bins_to_flash(&segments, &mut reporter)?;
+        Ok(())
+    }
+
+    fn erase(
+        &mut self,
+        part: Part,
+        offset: u32,
+        size: u32,
+        on_event: &mut dyn FnMut(FlashEvent),
+    ) -> Result<(), FlashError> {
+        on_event(FlashEvent::Erasing { part });
+        self.flasher.erase_region(offset, size)?;
+        Ok(())
+    }
+
+    /// Writes a full image: bootloader, partition table, the package's app into `ota_0`, and
+    /// `record` into `tgwcfg` if given. Then erases `otadata`, so the node boots `ota_0`.
+    ///
+    /// Without a record the node keeps the config it has.
+    pub fn flash_firmware(
+        &mut self,
+        package: &VerifiedPackage,
+        record: Option<&ConfigRecord>,
+        on_event: &mut dyn FnMut(FlashEvent),
+    ) -> Result<(), FlashError> {
+        if !std::ptr::eq(package.board(), self.board) {
+            return Err(FlashError::BoardMismatch {
+                package: package.board().name,
+                board: self.board.name,
+            });
+        }
+        let board = self.board;
+        let layout = self.layout;
+        let mut parts = vec![
+            (Part::Bootloader, board.bootloader_offset, board.bootloader),
+            (
+                Part::PartitionTable,
+                board.partition_table_offset,
+                board.partition_table,
+            ),
+            (Part::App, layout.app.offset, package.image()),
+        ];
+        if let Some(record) = record {
+            parts.push((Part::Config, layout.config.offset, record.as_bytes()));
+        }
+        self.write(&parts, on_event)?;
+        self.erase(
+            Part::OtaData,
+            layout.otadata.offset,
+            layout.otadata.size,
+            on_event,
+        )
+    }
+
+    /// Writes only the config record. The firmware reads it at the next boot.
+    pub fn write_config(
+        &mut self,
+        record: &ConfigRecord,
+        on_event: &mut dyn FnMut(FlashEvent),
+    ) -> Result<(), FlashError> {
+        let offset = self.layout.config.offset;
+        self.write(&[(Part::Config, offset, record.as_bytes())], on_event)
+    }
+
+    /// Erases the config record: the node falls back to its build-time settings.
+    pub fn erase_config(&mut self, on_event: &mut dyn FnMut(FlashEvent)) -> Result<(), FlashError> {
+        let config = self.layout.config;
+        self.erase(Part::Config, config.offset, config.size, on_event)
+    }
+
+    /// Reads the config record back, without the password or the key.
+    pub fn read_config(&mut self) -> Result<RecordState, FlashError> {
+        let bytes = self.read(self.layout.config.offset, RECORD_LEN)?;
+        Ok(config::inspect(&bytes))
+    }
+
+    /// Reads flash into memory with the stub's read command, checking its MD5. Unlike espflash's
+    /// own read functions it does not go through a file, since the config record holds secrets.
+    fn read(&mut self, offset: u32, len: usize) -> Result<Zeroizing<Vec<u8>>, FlashError> {
+        const BLOCK: u32 = 0x1000;
+        let size = u32::try_from(len).map_err(|_| FlashError::Espflash("read too long".into()))?;
+        let connection = self.flasher.connection();
+        connection.with_timeout(CommandType::ReadFlash.timeout(), |c| {
+            c.command(Command::ReadFlash {
+                offset,
+                size,
+                block_size: BLOCK,
+                max_in_flight: 64,
+            })
+        })?;
+        let mut data = Zeroizing::new(Vec::with_capacity(len));
+        while data.len() < len {
+            let chunk: Vec<u8> = Self::response(connection)?;
+            data.extend_from_slice(&chunk);
+            if data.len() < len && chunk.len() < BLOCK as usize {
+                return Err(FlashError::Espflash("short read from flash".into()));
+            }
+            connection.write_raw(u32::try_from(data.len()).unwrap_or(u32::MAX))?;
+        }
+        let digest: Vec<u8> = Self::response(connection)?;
+        if data.len() != len || digest[..] != Md5::digest(&data[..])[..] {
+            return Err(FlashError::Espflash(
+                "the data read from flash does not match its MD5".into(),
+            ));
+        }
+        Ok(data)
+    }
+
+    fn response(connection: &mut Connection) -> Result<Vec<u8>, FlashError> {
+        let response = connection
+            .read_flash_response()?
+            .ok_or_else(|| FlashError::Espflash("no answer to a flash read".into()))?;
+        response.value.try_into().map_err(FlashError::from)
+    }
+
+    /// Resets the chip into its app and closes the port.
+    pub fn finish(self, on_event: &mut dyn FnMut(FlashEvent)) -> Result<(), FlashError> {
+        on_event(FlashEvent::Resetting);
+        let mut connection = self.flasher.into_connection();
+        connection.reset_after(true, self.chip)?;
+        // Let the port close before anyone opens it again.
+        std::thread::sleep(Duration::from_millis(100));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::ESP32C3_4MB;
+
+    #[test]
+    fn pads_segments_to_words() {
+        assert_eq!(segment(0, &[1, 2, 3]).data.as_ref(), &[1, 2, 3, 0xFF]);
+        assert!(matches!(segment(0, &[1, 2, 3, 4]).data, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn knows_the_chip_of_every_board() {
+        for board in crate::board::BOARDS {
+            assert!(chip_of(board).is_some(), "{}", board.id);
+        }
+        assert_eq!(chip_of(&ESP32C3_4MB), Some(Chip::Esp32c3));
+    }
+
+    #[test]
+    fn reports_progress_per_part() {
+        let mut events = Vec::new();
+        let mut on_event = |e: FlashEvent| events.push(e);
+        let mut reporter = Reporter {
+            parts: vec![(0x0, Part::Bootloader, 8), (0x1_0000, Part::App, 16)],
+            current: None,
+            on_event: &mut on_event,
+        };
+        reporter.init(0x1_0000, 16);
+        reporter.update(20);
+        reporter.verifying();
+        reporter.finish(false);
+        reporter.init(0x9999, 4);
+        reporter.update(4);
+        assert_eq!(
+            events,
+            [
+                FlashEvent::Writing {
+                    part: Part::App,
+                    done: 0,
+                    total: 16
+                },
+                FlashEvent::Writing {
+                    part: Part::App,
+                    done: 16,
+                    total: 16
+                },
+                FlashEvent::Verifying { part: Part::App },
+                FlashEvent::Written {
+                    part: Part::App,
+                    offset: 0x1_0000,
+                    size: 16,
+                    skipped: false
+                },
+            ]
+        );
+    }
+}

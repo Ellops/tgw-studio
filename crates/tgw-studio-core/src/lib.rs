@@ -3,6 +3,7 @@
 
 pub mod board;
 pub mod config;
+pub mod flash;
 pub mod hex;
 pub mod keys;
 pub mod monitor;
