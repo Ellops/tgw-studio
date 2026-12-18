@@ -76,7 +76,7 @@ pub struct Layout {
 }
 
 /// The partition table lacks a partition the tool needs.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum LayoutError {
     /// The table does not parse.
     #[error("the partition table does not parse: {0}")]
