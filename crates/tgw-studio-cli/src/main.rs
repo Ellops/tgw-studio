@@ -18,7 +18,7 @@ use tgw_studio_core::keys::parse_uid;
 use tgw_studio_core::monitor::{DEFAULT_BAUD, Monitor, MonitorEvent, Telemetry};
 use tgw_studio_core::package::{Package, PackageInfo, TrustedKey, VerifiedPackage};
 use tgw_studio_core::ports;
-use tgw_studio_core::provision::{self, Prepared};
+use tgw_studio_core::provision::{self, Prepared, Ready};
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
@@ -182,8 +182,10 @@ fn run(cli: Cli) -> Res<()> {
                 None
             };
             let port_name = pick_port(port.port)?;
-            connect(&port_name, board)?
-                .flash_firmware(&verified, node.as_ref().map(Prepared::record), &mut show)
+            let session = connect(&port_name, board)?;
+            let node = node.map(save_key).transpose()?;
+            session
+                .flash_firmware(&verified, node.as_ref().map(Ready::record), &mut show)
                 .map_err(|e| e.to_string())?;
             finish_job(node.as_ref(), &port_name, monitor)
         }
@@ -195,7 +197,9 @@ fn run(cli: Cli) -> Res<()> {
             let board = find_board(&port.board)?;
             let node = prepare(&node)?;
             let port_name = pick_port(port.port)?;
-            connect(&port_name, board)?
+            let session = connect(&port_name, board)?;
+            let node = save_key(node)?;
+            session
                 .write_config(node.record(), &mut show)
                 .map_err(|e| e.to_string())?;
             finish_job(Some(&node), &port_name, monitor)
@@ -353,8 +357,7 @@ fn load(path: &Path, key: &str, board: &'static Board) -> Res<VerifiedPackage> {
     Ok(verified)
 }
 
-/// Builds the node's record. A new command key is saved to the key file before anything is
-/// written to the node.
+/// Checks the node's settings and builds its record. Nothing is written yet.
 fn prepare(args: &NodeArgs) -> Res<Prepared> {
     let uid = args.uid.ok_or("--uid is needed to provision a node")?;
     let ssid = args
@@ -389,8 +392,14 @@ fn prepare(args: &NodeArgs) -> Res<Prepared> {
     provision::prepare(&settings, &keys_path, args.new_key).map_err(|e| e.to_string())
 }
 
+/// Saves a new command key to the key file. Called once the node answers, right before the
+/// record goes to it.
+fn save_key(node: Prepared) -> Res<Ready> {
+    node.save_key().map_err(|e| e.to_string())
+}
+
 /// Reports what was provisioned, and opens the monitor if asked.
-fn finish_job(node: Option<&Prepared>, port: &str, monitor_after: bool) -> Res<()> {
+fn finish_job(node: Option<&Ready>, port: &str, monitor_after: bool) -> Res<()> {
     println!("Done.");
     if let Some(node) = node {
         let r = node.report();

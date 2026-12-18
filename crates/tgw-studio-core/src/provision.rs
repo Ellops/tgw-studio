@@ -1,8 +1,9 @@
 //! Getting a node's config record ready, and keeping the key file in step with it.
 //!
-//! The key file is written before anything goes to the node. If the write to the node then
-//! fails, the file already holds the key, and a retry reuses it: the file never misses a key that
-//! a node holds.
+//! [`prepare`] checks the settings and picks the key, writing nothing. [`Prepared::save_key`]
+//! then saves a new key to the key file, and only then hands over the record. If the write to the
+//! node fails after that, the file already holds the key and a retry reuses it: the file never
+//! misses a key that a node holds.
 
 use std::path::{Path, PathBuf};
 
@@ -26,9 +27,17 @@ pub enum ProvisionError {
     KeyFile(#[from] KeyFileError),
 }
 
-/// A record ready to write, whose key is already in the key file.
+/// A checked record whose key may not be saved yet.
 #[derive(Debug)]
 pub struct Prepared {
+    ready: Ready,
+    /// The key file with the new key in it, if the key is new.
+    unsaved: Option<KeyFile>,
+}
+
+/// A record ready to write, whose key is in the key file.
+#[derive(Debug)]
+pub struct Ready {
     record: ConfigRecord,
     report: ProvisionReport,
 }
@@ -47,21 +56,37 @@ pub struct ProvisionReport {
 }
 
 impl Prepared {
+    /// What the record holds and where its key goes.
+    #[must_use]
+    pub fn report(&self) -> &ProvisionReport {
+        &self.ready.report
+    }
+
+    /// Saves a new key to the key file, and hands over the record to write.
+    pub fn save_key(self) -> Result<Ready, ProvisionError> {
+        if let Some(keys) = &self.unsaved {
+            keys.write(&self.ready.report.key_file)?;
+        }
+        Ok(self.ready)
+    }
+}
+
+impl Ready {
     /// The record to write.
     #[must_use]
     pub fn record(&self) -> &ConfigRecord {
         &self.record
     }
 
-    /// What was done.
+    /// What the record holds and where its key is.
     #[must_use]
     pub fn report(&self) -> &ProvisionReport {
         &self.report
     }
 }
 
-/// Builds the node's record. The key is the one the key file has for this UID, or a new one if
-/// it has none or `renew_key` is set; a new key is saved to the file before this returns.
+/// Checks the settings and builds the node's record, writing nothing. The key is the one the key
+/// file has for this UID, or a new one if it has none or `renew_key` is set.
 pub fn prepare(
     settings: &NodeSettings,
     key_file: &Path,
@@ -76,7 +101,6 @@ pub fn prepare(
     let record = ConfigRecord::build(settings, &key)?;
     if new_key {
         keys.insert(uid, key);
-        keys.write(key_file)?;
     }
     let report = ProvisionReport {
         config: record.summary().clone(),
@@ -84,7 +108,10 @@ pub fn prepare(
         new_key,
         nodes_in_key_file: keys.len(),
     };
-    Ok(Prepared { record, report })
+    Ok(Prepared {
+        ready: Ready { record, report },
+        unsaved: new_key.then_some(keys),
+    })
 }
 
 #[cfg(test)]
@@ -100,32 +127,43 @@ mod tests {
         serde_json::from_str(&json).unwrap()
     }
 
-    fn key_in_record(prepared: &Prepared) -> [u8; 32] {
-        *tgw_devcfg::DeviceConfig::decode(prepared.record().as_bytes())
+    fn key_in_record(ready: &Ready) -> [u8; 32] {
+        *tgw_devcfg::DeviceConfig::decode(ready.record().as_bytes())
             .unwrap()
             .command_key()
     }
 
+    fn ready(uid: u32, path: &Path, renew: bool) -> Ready {
+        prepare(&settings(uid), path, renew)
+            .unwrap()
+            .save_key()
+            .unwrap()
+    }
+
     #[test]
-    fn saves_new_keys_first_and_reuses_them() {
+    fn saves_new_keys_before_handing_over_the_record_and_reuses_them() {
         let dir = std::env::temp_dir().join(format!("tgw-studio-prov-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("nodes.tgwkeys.json");
 
-        let first = prepare(&settings(1), &path, false).unwrap();
-        assert!(first.report().new_key);
+        let unsaved = prepare(&settings(1), &path, false).unwrap();
+        assert!(unsaved.report().new_key);
+        assert!(!path.exists(), "prepare writes nothing");
+        let first = unsaved.save_key().unwrap();
         let file = KeyFile::read_or_new(&path).unwrap();
         assert_eq!(file.get(1).unwrap().as_bytes(), &key_in_record(&first));
 
-        let again = prepare(&settings(1), &path, false).unwrap();
+        let again = ready(1, &path, false);
         assert!(!again.report().new_key);
         assert_eq!(key_in_record(&again), key_in_record(&first));
 
-        let renewed = prepare(&settings(1), &path, true).unwrap();
+        let renewed = ready(1, &path, true);
         assert!(renewed.report().new_key);
         assert_ne!(key_in_record(&renewed), key_in_record(&first));
+        let file = KeyFile::read_or_new(&path).unwrap();
+        assert_eq!(file.get(1).unwrap().as_bytes(), &key_in_record(&renewed));
 
-        let other = prepare(&settings(2), &path, false).unwrap();
+        let other = ready(2, &path, false);
         assert_eq!(other.report().nodes_in_key_file, 2);
         fs::remove_dir_all(&dir).unwrap();
     }
