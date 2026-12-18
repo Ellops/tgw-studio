@@ -130,7 +130,10 @@ function showProblem(message, field) {
 function blocked() {
   if (!state.port) return { message: "Plug in a board and choose its port on the Device screen." };
   if (!writesApp()) return null;
-  if (!pkg) return { message: "Choose a firmware package.", field: "package" };
+  if (!pkg) {
+    const skip = writesNode() ? " To write only the node's settings, untick “Write the firmware”." : "";
+    return { message: `Choose a firmware package.${skip}`, field: "package" };
+  }
   if (pkg.error) return { message: "This package can't be read. Choose another one.", field: "package" };
   if (!pkg.report?.check) return { message: "Set the OTA public key in App settings first." };
   if (!pkg.report.check.ok) return { message: "This package failed its check. Choose another one.", field: "package" };
