@@ -16,7 +16,7 @@ serde_json = "1"
 tgw-devcfg.workspace = true
 tgw2-proto.workspace = true
 thiserror = "2"
-zeroize = { version = "1", features = ["derive"] }
+zeroize = { version = "1", features = ["derive", "serde"] }
 
 [dev-dependencies]
 tgw-ota-core.workspace = true

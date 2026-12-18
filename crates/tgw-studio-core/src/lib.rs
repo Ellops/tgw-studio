@@ -2,6 +2,7 @@
 //! tool are thin layers over this crate.
 
 pub mod board;
+pub mod config;
 pub mod hex;
 pub mod keys;
 pub mod package;
