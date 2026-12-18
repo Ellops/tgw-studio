@@ -249,9 +249,12 @@ impl KeyFile {
         json
     }
 
-    /// Writes the file. It goes to a temporary file first, so a failed write never leaves half a
-    /// key file behind.
+    /// Writes the file, creating its folder if needed. It goes to a temporary file first, so a
+    /// failed write never leaves half a key file behind.
     pub fn write(&self, path: &Path) -> Result<(), KeyFileError> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
         fs::write(&tmp, self.to_json())?;
