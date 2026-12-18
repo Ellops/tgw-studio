@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tgw_studio_core::apps::Installed;
 use tgw_studio_core::board::{self, Board};
@@ -35,6 +35,8 @@ use tgw_studio_core::watch::{DEFAULT_THRESHOLD, Verdict, Watch};
 const FLASH_EVENT: &str = "flash:progress";
 /// Event carrying what the monitor [`Seen`].
 const MONITOR_EVENT: &str = "monitor:event";
+/// Event telling the UI that closing the window was refused because a job is running.
+const CLOSE_BLOCKED_EVENT: &str = "app:close-blocked";
 
 type Res<T> = Result<T, String>;
 
@@ -535,6 +537,15 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
+        .on_window_event(|window, event| {
+            // Closing now would leave the board half flashed.
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && window.state::<AppState>().busy.load(Ordering::Acquire)
+            {
+                api.prevent_close();
+                let _ = window.emit(CLOSE_BLOCKED_EVENT, ());
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             list_boards,
             list_ports,
