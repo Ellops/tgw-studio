@@ -474,16 +474,21 @@ fn monitor(port: &str, reset: bool, raw: bool) -> Res<()> {
     if reset {
         monitor.reset();
     }
+    let mut out = io::stdout().lock();
     for event in rx {
-        match event {
-            MonitorEvent::Log { text } => println!("{text}"),
-            MonitorEvent::Telemetry { line, .. } if raw => println!("{line}"),
-            MonitorEvent::Telemetry { report, .. } => println!("{}", report_line(&report)),
-            MonitorEvent::BadReport { text, error } => println!("{text}   <- bad report: {error}"),
-            MonitorEvent::Reconnected => println!("[port reopened]"),
+        let line = match event {
+            MonitorEvent::Log { text } => text,
+            MonitorEvent::Telemetry { line, .. } if raw => line,
+            MonitorEvent::Telemetry { report, .. } => report_line(&report),
+            MonitorEvent::BadReport { text, error } => format!("{text}   <- bad report: {error}"),
+            MonitorEvent::Reconnected => "[port reopened]".into(),
             MonitorEvent::Closed { error } => {
                 return error.map_or(Ok(()), |e| Err(format!("monitor stopped: {e}")));
             }
+        };
+        // The reader of a pipe went away (`... | head`): that ends the monitor, it is no error.
+        if writeln!(out, "{line}").is_err() {
+            break;
         }
     }
     drop(monitor);
