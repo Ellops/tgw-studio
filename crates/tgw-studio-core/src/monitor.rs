@@ -211,15 +211,27 @@ fn reset(serial: &mut dyn SerialPort, pid: Option<u16>) -> serialport::Result<()
 
 impl Monitor {
     /// Opens `port` and sends every event to `on_event` from the monitor's thread.
+    ///
+    /// Right after a flash job the port may be missing for a moment, while a USB-Serial-JTAG
+    /// chip comes back on the bus, so opening is retried for a few seconds.
     pub fn start(
         port: &str,
         baud: u32,
         mut on_event: impl FnMut(MonitorEvent) + Send + 'static,
     ) -> Result<Self, MonitorError> {
-        let serial = open(port, baud).map_err(|source| MonitorError::Open {
-            port: port.to_owned(),
-            source,
-        })?;
+        let deadline = Instant::now() + REOPEN_FOR;
+        let serial = loop {
+            match open(port, baud) {
+                Ok(serial) => break serial,
+                Err(_) if Instant::now() < deadline => sleep(Duration::from_millis(200)),
+                Err(source) => {
+                    return Err(MonitorError::Open {
+                        port: port.to_owned(),
+                        source,
+                    });
+                }
+            }
+        };
         let pid = ports::usb_info(port).map(|usb| usb.pid);
         let stop = Arc::new(AtomicBool::new(false));
         let (requests, inbox) = mpsc::channel();
