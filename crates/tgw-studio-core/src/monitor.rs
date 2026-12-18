@@ -74,7 +74,14 @@ pub enum MonitorEvent {
         text: String,
     },
     /// A report.
-    Telemetry(Telemetry),
+    Telemetry {
+        /// The reading.
+        #[serde(flatten)]
+        report: Telemetry,
+        /// The line as the node sent it, prefix included.
+        #[serde(skip)]
+        line: String,
+    },
     /// A line with the report prefix that does not parse.
     BadReport {
         /// The line.
@@ -110,7 +117,10 @@ pub fn parse_line(raw: &str) -> MonitorEvent {
         };
     }
     match serde_json::from_str::<Telemetry>(rest) {
-        Ok(report) => MonitorEvent::Telemetry(report),
+        Ok(report) => MonitorEvent::Telemetry {
+            report,
+            line: text[at..].to_owned(),
+        },
         Err(e) => MonitorEvent::BadReport {
             error: e.to_string(),
             text,
@@ -340,9 +350,11 @@ mod tests {
 
     #[test]
     fn parses_the_documented_report() {
-        let MonitorEvent::Telemetry(t) = parse_line(&format!("{REPORT}\r\n")) else {
+        let MonitorEvent::Telemetry { report: t, line } = parse_line(&format!("{REPORT}\r\n"))
+        else {
             panic!("not a report");
         };
+        assert_eq!(line, REPORT, "the node's own line, not a re-encoded one");
         assert_eq!(t.uid, "0x32000001");
         assert_eq!((t.n, t.up_ms), (42, 8400));
         assert_eq!(t.imu.as_deref(), Some("MPU-6500"));
@@ -353,7 +365,7 @@ mod tests {
     #[test]
     fn reads_nulls_missing_and_unknown_keys() {
         let line = r#"TGW:TEL {"v":2,"uid":"0x32000001","n":1,"up_ms":200,"imu":null,"vib_peak_g":null,"temp_c":21.5,"humidity":40}"#;
-        let MonitorEvent::Telemetry(t) = parse_line(line) else {
+        let MonitorEvent::Telemetry { report: t, .. } = parse_line(line) else {
             panic!("not a report");
         };
         assert_eq!(t.imu, None);
@@ -364,10 +376,13 @@ mod tests {
     #[test]
     fn reads_a_report_after_a_fragment() {
         // Seen on a C3 SuperMini when the monitor opened mid-stream.
-        let line = format!("TGW:TEL {REPORT}");
-        assert!(matches!(parse_line(&line), MonitorEvent::Telemetry(_)));
-        let line = format!("TGW:TEL {{\"v\":1,\"ui{REPORT}");
-        assert!(matches!(parse_line(&line), MonitorEvent::Telemetry(_)));
+        for fragment in ["TGW:TEL ", "TGW:TEL {\"v\":1,\"ui"] {
+            let MonitorEvent::Telemetry { line, .. } = parse_line(&format!("{fragment}{REPORT}"))
+            else {
+                panic!("not a report after {fragment:?}");
+            };
+            assert_eq!(line, REPORT, "without the fragment");
+        }
         // Seen after a reset from the monitor: a cut report, then the ROM's first line.
         assert_eq!(
             parse_line("TGW:TEL ESP-ROM:esp32c3-api1-20210207\r"),
@@ -410,6 +425,7 @@ mod tests {
         let json = serde_json::to_value(parse_line(REPORT)).unwrap();
         assert_eq!(json["kind"], "telemetry");
         assert_eq!(json["uid"], "0x32000001");
+        assert_eq!(json.get("line"), None);
         let json = serde_json::to_value(MonitorEvent::Closed { error: None }).unwrap();
         assert_eq!(json["kind"], "closed");
     }

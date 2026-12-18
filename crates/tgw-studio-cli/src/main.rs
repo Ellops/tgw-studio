@@ -477,8 +477,8 @@ fn monitor(port: &str, reset: bool, raw: bool) -> Res<()> {
     for event in rx {
         match event {
             MonitorEvent::Log { text } => println!("{text}"),
-            MonitorEvent::Telemetry(t) if raw => println!("TGW:TEL {t:?}"),
-            MonitorEvent::Telemetry(t) => println!("{}", report_line(&t)),
+            MonitorEvent::Telemetry { line, .. } if raw => println!("{line}"),
+            MonitorEvent::Telemetry { report, .. } => println!("{}", report_line(&report)),
             MonitorEvent::BadReport { text, error } => println!("{text}   <- bad report: {error}"),
             MonitorEvent::Reconnected => println!("[port reopened]"),
             MonitorEvent::Closed { error } => {
