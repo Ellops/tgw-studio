@@ -1,2 +1,4 @@
 //! Everything `tgw-studio` does to a node, without any UI: the desktop app and the command line
 //! tool are thin layers over this crate.
+
+pub mod board;

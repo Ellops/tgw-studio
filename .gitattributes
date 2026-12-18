@@ -1,0 +1,2 @@
+# Boot files and images are binary: never convert their line endings.
+*.bin binary

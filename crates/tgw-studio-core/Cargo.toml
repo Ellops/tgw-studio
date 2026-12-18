@@ -8,6 +8,12 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+esp-idf-part = "0.6"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+tgw2-proto.workspace = true
 
 [lints]
 workspace = true
