@@ -3,4 +3,5 @@
 
 pub mod board;
 pub mod hex;
+pub mod keys;
 pub mod package;
