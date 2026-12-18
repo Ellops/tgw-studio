@@ -10,14 +10,15 @@ use std::sync::mpsc;
 use clap::{Args, Parser, Subcommand};
 use tgw_studio_core::board::{self, Board};
 use tgw_studio_core::config::{
-    ConfigRecord, DEFAULT_GATEWAY_PORT, DEFAULT_HEARTBEAT_EVERY, DEFAULT_SAMPLE_INTERVAL_SECS,
-    NodeSettings, RecordState,
+    DEFAULT_GATEWAY_PORT, DEFAULT_HEARTBEAT_EVERY, DEFAULT_SAMPLE_INTERVAL_SECS, NodeSettings,
+    RecordState,
 };
 use tgw_studio_core::flash::{FlashEvent, Part, Session};
-use tgw_studio_core::keys::{CommandKey, KeyFile, format_uid, parse_uid};
+use tgw_studio_core::keys::parse_uid;
 use tgw_studio_core::monitor::{DEFAULT_BAUD, Monitor, MonitorEvent, Telemetry};
 use tgw_studio_core::package::{Package, PackageInfo, TrustedKey, VerifiedPackage};
 use tgw_studio_core::ports;
+use tgw_studio_core::provision::{self, Prepared};
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
@@ -182,9 +183,9 @@ fn run(cli: Cli) -> Res<()> {
             };
             let port_name = pick_port(port.port)?;
             connect(&port_name, board)?
-                .flash_firmware(&verified, node.as_ref().map(|n| &n.record), &mut show)
+                .flash_firmware(&verified, node.as_ref().map(Prepared::record), &mut show)
                 .map_err(|e| e.to_string())?;
-            finish_job(node, &port_name, monitor)
+            finish_job(node.as_ref(), &port_name, monitor)
         }
         Cmd::Provision {
             port,
@@ -195,9 +196,9 @@ fn run(cli: Cli) -> Res<()> {
             let node = prepare(&node)?;
             let port_name = pick_port(port.port)?;
             connect(&port_name, board)?
-                .write_config(&node.record, &mut show)
+                .write_config(node.record(), &mut show)
                 .map_err(|e| e.to_string())?;
-            finish_job(Some(node), &port_name, monitor)
+            finish_job(Some(&node), &port_name, monitor)
         }
         Cmd::Unprovision(args) => {
             let board = find_board(&args.board)?;
@@ -352,16 +353,9 @@ fn load(path: &Path, key: &str, board: &'static Board) -> Res<VerifiedPackage> {
     Ok(verified)
 }
 
-/// A node's record, and where its key goes.
-struct Node {
-    uid: u32,
-    record: ConfigRecord,
-    keys: KeyFile,
-    keys_path: PathBuf,
-    new_key: bool,
-}
-
-fn prepare(args: &NodeArgs) -> Res<Node> {
+/// Builds the node's record. A new command key is saved to the key file before anything is
+/// written to the node.
+fn prepare(args: &NodeArgs) -> Res<Prepared> {
     let uid = args.uid.ok_or("--uid is needed to provision a node")?;
     let ssid = args
         .ssid
@@ -384,11 +378,6 @@ fn prepare(args: &NodeArgs) -> Res<Node> {
                 .map_err(|e| e.to_string())?,
         )
     };
-    let mut keys = KeyFile::read_or_new(&keys_path).map_err(|e| e.to_string())?;
-    let (key, new_key) = match keys.get(uid) {
-        Some(key) if !args.new_key => (key.clone(), false),
-        _ => (CommandKey::generate().map_err(|e| e.to_string())?, true),
-    };
     let settings = NodeSettings {
         device_uid: uid,
         wifi_ssid: ssid,
@@ -397,40 +386,29 @@ fn prepare(args: &NodeArgs) -> Res<Node> {
         sample_interval_secs: args.interval,
         heartbeat_every: args.heartbeat,
     };
-    let record = ConfigRecord::build(&settings, &key).map_err(|e| e.to_string())?;
-    keys.insert(uid, key);
-    Ok(Node {
-        uid,
-        record,
-        keys,
-        keys_path,
-        new_key,
-    })
+    provision::prepare(&settings, &keys_path, args.new_key).map_err(|e| e.to_string())
 }
 
-/// Saves the key file, and opens the monitor if asked.
-fn finish_job(node: Option<Node>, port: &str, monitor_after: bool) -> Res<()> {
+/// Reports what was provisioned, and opens the monitor if asked.
+fn finish_job(node: Option<&Prepared>, port: &str, monitor_after: bool) -> Res<()> {
     println!("Done.");
     if let Some(node) = node {
-        node.keys
-            .write(&node.keys_path)
-            .map_err(|e| e.to_string())?;
-        let s = node.record.summary();
+        let r = node.report();
         println!(
             "Provisioned {}: Wi-Fi {:?}, gateway {}.",
-            s.device_uid, s.wifi_ssid, s.gateway
+            r.config.device_uid, r.config.wifi_ssid, r.config.gateway
         );
-        let what = if node.new_key {
+        let what = if r.new_key {
             "New command key"
         } else {
             "Command key (kept)"
         };
         println!(
             "{what} for {} is in {} ({} node(s)). Import it with\n  cargo loco task keys:import file:{}\nthen delete the file.",
-            format_uid(node.uid),
-            node.keys_path.display(),
-            node.keys.len(),
-            node.keys_path.display()
+            r.config.device_uid,
+            r.key_file.display(),
+            r.nodes_in_key_file,
+            r.key_file.display()
         );
     }
     if monitor_after {
