@@ -182,6 +182,11 @@ pub fn flash_map(board: &Board) -> Result<Vec<MapEntry>, LayoutError> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "stage", rename_all = "snake_case")]
 pub enum FlashEvent {
+    /// The writes are about to start.
+    Planned {
+        /// Bytes all of them will write.
+        total: usize,
+    },
     /// Writing a part.
     Writing {
         /// The part.
@@ -412,6 +417,9 @@ impl Session {
             .iter()
             .map(|&(_, addr, data)| segment(addr, data))
             .collect();
+        on_event(FlashEvent::Planned {
+            total: segments.iter().map(|s| s.data.len()).sum(),
+        });
         let mut reporter = Reporter {
             parts: parts
                 .iter()

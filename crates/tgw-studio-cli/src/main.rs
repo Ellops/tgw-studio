@@ -456,6 +456,7 @@ fn show(event: FlashEvent) {
         Part::OtaData => "otadata",
     };
     match event {
+        FlashEvent::Planned { total } => println!("  {total} bytes to write"),
         FlashEvent::Writing { part, done, total } => {
             let pct = (done * 100).checked_div(total).unwrap_or(100);
             print!("\r  writing {:<16} {pct:>3}%", name(part));
