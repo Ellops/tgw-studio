@@ -35,7 +35,7 @@ struct Cli {
 enum Cmd {
     /// List serial ports, likely nodes first.
     Ports,
-    /// Show the chip on a port and the config record it holds.
+    /// Show the chip on a port, the apps on its flash and its config record.
     Info(PortArgs),
     /// Show what a firmware package holds, and check it if an OTA key is given.
     Inspect {
