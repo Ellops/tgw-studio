@@ -29,8 +29,8 @@ pub struct CommandKey([u8; tgw_devcfg::COMMAND_KEY_LEN]);
 /// A key the tool refuses.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum KeyError {
-    /// Not 64 hex digits.
-    #[error("the command key is not 64 hex digits: {0}")]
+    /// Not 64 hex digits, or not hex at all.
+    #[error("bad command key: {0}")]
     Hex(HexError),
     /// All zeros, all `0xFF`, or the published development key.
     #[error("the command key is all zeros, all FF or the published development key")]

@@ -36,8 +36,8 @@ pub struct TrustedKey(VerifyingKey);
 /// Text that is not a usable public key.
 #[derive(Debug, Clone, Copy, Error, PartialEq, Eq)]
 pub enum TrustedKeyError {
-    /// Not 64 hex digits.
-    #[error("the OTA public key is not 64 hex digits: {0}")]
+    /// Not 64 hex digits, or not hex at all.
+    #[error("bad OTA public key: {0}")]
     Hex(HexError),
     /// 32 bytes that are not an Ed25519 public key.
     #[error("the OTA public key is not a valid Ed25519 key")]
