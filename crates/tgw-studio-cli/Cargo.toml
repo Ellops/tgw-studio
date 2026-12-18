@@ -1,0 +1,21 @@
+[package]
+name = "tgw-studio-cli"
+description = "Command line front end of tgw-studio: flash, provision and monitor TGW nodes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tgw-studio"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+rpassword = "7"
+tgw-studio-core = { path = "../tgw-studio-core" }
+zeroize = "1"
+
+[lints]
+workspace = true
