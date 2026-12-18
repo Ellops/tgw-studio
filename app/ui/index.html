@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>TGW Studio</title>
+  <style>
+    body { font: 14px system-ui, "Segoe UI", sans-serif; margin: 16px; color: #191919; }
+    h1 { font-size: 18px; margin: 0 0 4px; }
+    p.note { color: #666; margin: 0 0 16px; }
+    section { border: 1px solid #ddd; border-radius: 6px; padding: 10px 12px; margin-bottom: 12px; }
+    h2 { font-size: 14px; margin: 0 0 8px; }
+    input { font: inherit; padding: 3px 6px; }
+    input.wide { width: 46em; }
+    button { font: inherit; padding: 3px 10px; margin-right: 4px; }
+    pre { background: #f6f6f6; padding: 8px; margin: 8px 0 0; max-height: 260px; overflow: auto;
+          white-space: pre-wrap; font: 12px ui-monospace, Consolas, monospace; }
+  </style>
+</head>
+<body>
+  <h1>TGW Studio</h1>
+  <p class="note">Backend check page. The real screens come in phase 5.</p>
+
+  <section>
+    <h2>Node</h2>
+    <label>Port <select id="port"></select></label>
+    <button id="refresh">Refresh ports</button>
+    <button id="info">Device info</button>
+    <pre id="device"></pre>
+  </section>
+
+  <section>
+    <h2>Monitor</h2>
+    <button id="mon-start">Start</button>
+    <button id="mon-reset">Reset node</button>
+    <button id="mon-stop">Stop</button>
+    <pre id="report"></pre>
+    <pre id="log"></pre>
+  </section>
+
+  <section>
+    <h2>Package</h2>
+    <div><input id="pkg" class="wide" placeholder="Path to a .tgwpkg file"></div>
+    <div><input id="key" class="wide" placeholder="OTA public key (64 hex digits)"></div>
+    <button id="inspect">Inspect</button>
+    <button id="flash">Flash</button>
+    <pre id="package"></pre>
+  </section>
+
+  <script src="main.js"></script>
+</body>
+</html>

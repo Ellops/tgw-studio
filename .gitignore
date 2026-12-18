@@ -8,3 +8,5 @@ keys.json
 # Firmware packages and images stay out of the repo.
 *.tgwpkg
 /*.bin
+# Tauri's capability schemas, generated at build time
+/app/src-tauri/gen/schemas
