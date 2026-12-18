@@ -29,6 +29,8 @@ pub struct PortInfo {
     pub name: String,
     /// How it reaches its chip.
     pub kind: PortKind,
+    /// The port probably has an ESP chip behind it: a USB-Serial-JTAG or a USB-UART bridge.
+    pub likely_node: bool,
     /// USB vendor ID.
     pub vid: Option<u16>,
     /// USB product ID.
@@ -39,14 +41,6 @@ pub struct PortInfo {
     pub manufacturer: Option<String>,
     /// USB serial number. On the C3's USB-Serial-JTAG it is the chip's MAC address.
     pub serial_number: Option<String>,
-}
-
-impl PortInfo {
-    /// The port probably has an ESP chip behind it.
-    #[must_use]
-    pub fn likely_node(&self) -> bool {
-        matches!(self.kind, PortKind::UsbSerialJtag | PortKind::UsbUartBridge)
-    }
 }
 
 /// Classifies a USB serial device by vendor and product ID.
@@ -64,18 +58,23 @@ pub fn kind_of(vid: u16, pid: u16) -> PortKind {
 
 fn info(name: String, ty: &SerialPortType) -> PortInfo {
     match ty {
-        SerialPortType::UsbPort(usb) => PortInfo {
-            kind: kind_of(usb.vid, usb.pid),
-            vid: Some(usb.vid),
-            pid: Some(usb.pid),
-            product: usb.product.clone(),
-            manufacturer: usb.manufacturer.clone(),
-            serial_number: usb.serial_number.clone(),
-            name,
-        },
+        SerialPortType::UsbPort(usb) => {
+            let kind = kind_of(usb.vid, usb.pid);
+            PortInfo {
+                kind,
+                likely_node: matches!(kind, PortKind::UsbSerialJtag | PortKind::UsbUartBridge),
+                vid: Some(usb.vid),
+                pid: Some(usb.pid),
+                product: usb.product.clone(),
+                manufacturer: usb.manufacturer.clone(),
+                serial_number: usb.serial_number.clone(),
+                name,
+            }
+        }
         _ => PortInfo {
             name,
             kind: PortKind::Other,
+            likely_node: false,
             vid: None,
             pid: None,
             product: None,
@@ -92,8 +91,8 @@ pub fn list() -> Result<Vec<PortInfo>, serialport::Error> {
         .map(|p| info(p.port_name, &p.port_type))
         .collect();
     ports.sort_by(|a, b| {
-        b.likely_node()
-            .cmp(&a.likely_node())
+        b.likely_node
+            .cmp(&a.likely_node)
             .then_with(|| a.name.cmp(&b.name))
     });
     Ok(ports)
@@ -129,9 +128,9 @@ mod tests {
     fn listing_ports_does_not_fail() {
         // Whatever is plugged in, listing must work and put likely nodes first.
         let ports = list().unwrap();
-        let first_other = ports.iter().position(|p| !p.likely_node());
+        let first_other = ports.iter().position(|p| !p.likely_node);
         if let Some(i) = first_other {
-            assert!(ports[i..].iter().all(|p| !p.likely_node()));
+            assert!(ports[i..].iter().all(|p| !p.likely_node));
         }
     }
 }

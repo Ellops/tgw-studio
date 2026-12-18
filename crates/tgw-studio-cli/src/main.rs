@@ -230,7 +230,7 @@ fn list_ports() -> Res<()> {
             (Some(vid), Some(pid)) => format!("{vid:04X}:{pid:04X}"),
             _ => "-".into(),
         };
-        let mark = if p.likely_node() { "*" } else { " " };
+        let mark = if p.likely_node { "*" } else { " " };
         let product = p.product.unwrap_or_default();
         let kind = format!("{:?}", p.kind);
         println!("{mark} {:<14} {ids:<10} {kind:<14} {product}", p.name);
@@ -246,7 +246,7 @@ fn pick_port(given: Option<String>) -> Res<String> {
     let nodes: Vec<_> = ports::list()
         .map_err(|e| e.to_string())?
         .into_iter()
-        .filter(ports::PortInfo::likely_node)
+        .filter(|p| p.likely_node)
         .collect();
     match nodes.as_slice() {
         [one] => Ok(one.name.clone()),
