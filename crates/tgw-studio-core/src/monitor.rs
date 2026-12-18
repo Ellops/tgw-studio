@@ -92,11 +92,14 @@ pub enum MonitorEvent {
 }
 
 /// Turns one line of serial output into an event.
+///
+/// A report is read from the last prefix on the line: the C3's USB-Serial-JTAG drops output
+/// while no host reads it, so the first line after opening the port can start with a fragment.
 #[must_use]
 pub fn parse_line(raw: &str) -> MonitorEvent {
     let text = strip_ansi(raw.trim_end_matches(['\r', '\n']));
-    match text.strip_prefix(TEL_PREFIX) {
-        Some(json) => match serde_json::from_str::<Telemetry>(json) {
+    match text.rfind(TEL_PREFIX) {
+        Some(at) => match serde_json::from_str::<Telemetry>(&text[at + TEL_PREFIX.len()..]) {
             Ok(report) => MonitorEvent::Telemetry(report),
             Err(e) => MonitorEvent::BadReport {
                 error: e.to_string(),
@@ -336,6 +339,15 @@ mod tests {
         assert_eq!(t.imu, None);
         assert_eq!(t.vib_rms_g, None);
         assert_eq!(t.temp_c, Some(21.5));
+    }
+
+    #[test]
+    fn reads_a_report_after_a_fragment() {
+        // Seen on a C3 SuperMini when the monitor opened mid-stream.
+        let line = format!("TGW:TEL {REPORT}");
+        assert!(matches!(parse_line(&line), MonitorEvent::Telemetry(_)));
+        let line = format!("TGW:TEL {{\"v\":1,\"ui{REPORT}");
+        assert!(matches!(parse_line(&line), MonitorEvent::Telemetry(_)));
     }
 
     #[test]
