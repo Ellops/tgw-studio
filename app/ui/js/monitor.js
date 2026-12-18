@@ -316,7 +316,7 @@ function initLog() {
 function status() {
   const { on, live, opening, error } = state.monitor;
   if (error) return error;
-  if (!on) return state.port ? `Reads the node on ${state.port} without restarting it` : "Plug in a board to monitor it";
+  if (!on) return state.port ? `Reads the node over USB (${state.port}) without restarting it` : "Plug in a board to monitor it";
   if (isBusy()) return "Paused while the port is in use";
   if (opening) return `Opening ${state.port}`;
   const last = points.at(-1);
@@ -324,10 +324,10 @@ function status() {
   if (live && last && quiet < SILENT_AFTER) {
     const recent = since(5000);
     const rate = recent.length > 2 ? ((recent.length - 1) * 1000) / (last.at - recent[0].at) : null;
-    return `Receiving from ${latest.uid} on ${state.port}${rate ? `, ${rate.toFixed(rate < 1 ? 1 : 0)} reports a second` : ""}`;
+    return `Receiving over USB (${state.port}) from ${latest.uid}${rate ? `, ${rate.toFixed(rate < 1 ? 1 : 0)} reports a second` : ""}`;
   }
-  if (quiet < SILENT_AFTER) return `Listening on ${state.port}`;
-  return `No reports on ${state.port} for ${duration(quiet)}`;
+  if (quiet < SILENT_AFTER) return `Listening over USB (${state.port})`;
+  return `No reports over USB (${state.port}) for ${duration(quiet)}`;
 }
 
 function renderBar() {
