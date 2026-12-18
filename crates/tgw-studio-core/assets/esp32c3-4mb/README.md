@@ -22,7 +22,8 @@ espflash save-image --chip esp32c3 --merge --flash-size 4mb \
 ```
 
 - `bootloader.bin` is espflash's bundled ESP-IDF second-stage bootloader for the ESP32-C3, with
-  its header set to DIO, 80 MHz, 4 MB and its SHA-256 updated. It is cut at its real end: header,
+  its header set to DIO, 40 MHz, 4 MB (header byte 3 is `0x20`) and its SHA-256 updated; on the
+  board it logs `SPI Speed : 40MHz` and `SPI Mode : DIO`. It is cut at its real end: header,
   segments, checksum padding and the 32-byte digest.
 - `partition-table.bin` is the table's 7 entries and its MD5 entry. The flasher erases the rest of
   the sector, which leaves it `0xFF` as in the merged image.
