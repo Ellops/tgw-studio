@@ -7,4 +7,5 @@ Work in progress.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The app bundles the Barlow typeface under the
+[SIL Open Font License](app/ui/fonts/OFL.txt).
