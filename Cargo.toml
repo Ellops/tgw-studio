@@ -12,8 +12,8 @@ publish = false
 [workspace.dependencies]
 # Shared with the firmware and the OTA tools, pinned to the commits this tool was tested against.
 tgw-devcfg = { git = "https://github.com/Ellops/telemetry-node-esp32", rev = "eff311a6d44dc6832856bfc7ddddb7d17e907197" }
-tgw2-proto = { git = "https://github.com/Ellops/tgw-control-ota", rev = "6e3507f2ab198fbdd94146285c4f95945be70383" }
-tgw-ota-core = { git = "https://github.com/Ellops/tgw-control-ota", rev = "6e3507f2ab198fbdd94146285c4f95945be70383" }
+tgw2-proto = { git = "https://github.com/Ellops/tgw-control-ota", rev = "c091d6cfd411bc2893753aec583a2fddbb98141a" }
+tgw-ota-core = { git = "https://github.com/Ellops/tgw-control-ota", rev = "c091d6cfd411bc2893753aec583a2fddbb98141a" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
